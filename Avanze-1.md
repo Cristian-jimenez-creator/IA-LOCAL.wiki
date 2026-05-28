@@ -19,7 +19,7 @@ import speech_recognition as sr
 from PIL import Image, ImageGrab
 
 # =========================
-# HOTKEY GLOBAL (TECLA 5)
+# HOTKEY GLOBAL (TECLA 5) - PTT
 # =========================
 try:
     from pynput import keyboard
@@ -31,26 +31,65 @@ except ImportError:
 # =========================
 # CONFIGURACIÓN TTS / STT 100% OFFLINE
 # =========================
-PIPER_MODEL = "es_AR-daniela-high.onnx"  # Voz femenina argentina Daniela (Piper)
+PIPER_MODEL = "es_AR-daniela-high.onnx"
 PIPER_CONFIG = "es_AR-daniela-high.onnx.json"
 PIPER_AVAILABLE = False
 VOSK_AVAILABLE = False
 
-# Intentar cargar Piper (TTS offline principal)
-try:
-    from piper import PiperVoice
-    PIPER_AVAILABLE = True
-    print("[NOVA] Piper importado correctamente.")
-except ImportError:
+# --- DETECCIÓN ROBUSTA DE PIPER (librería Python) ---
+PiperVoiceClass = None
+PIPER_IMPORT_PATH = None
+
+def _try_import_piper():
+    global PIPER_AVAILABLE, PiperVoiceClass, PIPER_IMPORT_PATH
+    try:
+        from piper import PiperVoice
+        PIPER_AVAILABLE = True
+        PIPER_IMPORT_PATH = "from piper import PiperVoice"
+        PiperVoiceClass = PiperVoice
+        print("[NOVA] ✅ Piper librería detectada: from piper import PiperVoice")
+        return
+    except Exception as e1:
+        print(f"[NOVA] ❌ Falló import 'from piper import PiperVoice': {e1}")
+
+    try:
+        from piper.voice import PiperVoice
+        PIPER_AVAILABLE = True
+        PIPER_IMPORT_PATH = "from piper.voice import PiperVoice"
+        PiperVoiceClass = PiperVoice
+        print("[NOVA] ✅ Piper librería detectada: from piper.voice import PiperVoice")
+        return
+    except Exception as e2:
+        print(f"[NOVA] ❌ Falló import 'from piper.voice import PiperVoice': {e2}")
+
+    try:
+        import piper
+        if hasattr(piper, 'PiperVoice'):
+            PIPER_AVAILABLE = True
+            PIPER_IMPORT_PATH = "import piper + atributo PiperVoice"
+            PiperVoiceClass = piper.PiperVoice
+            print("[NOVA] ✅ Piper librería detectada: import piper")
+            return
+        elif hasattr(piper, 'voice') and hasattr(piper.voice, 'PiperVoice'):
+            PIPER_AVAILABLE = True
+            PIPER_IMPORT_PATH = "import piper + piper.voice.PiperVoice"
+            PiperVoiceClass = piper.voice.PiperVoice
+            print("[NOVA] ✅ Piper librería detectada: import piper.voice")
+            return
+    except Exception as e3:
+        print(f"[NOVA] ❌ Falló import 'import piper': {e3}")
+
     PIPER_AVAILABLE = False
-    print("[NOVA] Piper no instalado. Instálalo: pip install piper-tts")
+    print("[NOVA] ⚠️ Piper librería Python NO disponible.")
+
+_try_import_piper()
 
 # Fallback TTS offline
 try:
     import pyttsx3
 except ImportError:
     pyttsx3 = None
-    print("[NOVA] pyttsx3 no instalado. No habrá fallback de voz.")
+    print("[NOVA] ⚠️ pyttsx3 no instalado.")
 
 # Intentar cargar Vosk (STT offline)
 try:
@@ -63,6 +102,17 @@ except ImportError:
     print("[NOVA] Modelo español: https://alphacephei.com/vosk/models")
 
 VOSK_MODEL_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vosk-model-small-es-0.42")
+
+# PyAudio para grabación PTT de bajo nivel (OPCIONAL pero recomendado)
+try:
+    import pyaudio
+    import numpy as np
+    PYAUDIO_AVAILABLE = True
+except ImportError:
+    PYAUDIO_AVAILABLE = False
+    np = None
+    print("[NOVA] ℹ️ PyAudio no disponible. Se usará modo híbrido speech_recognition para PTT.")
+    print("[NOVA] Para mejor calidad instala PyAudio (ver instrucciones al final).")
 
 # =========================
 # CONFIGURACIÓN DE MENTE
@@ -212,7 +262,7 @@ class MenteNova:
         prompt = f"""Eres Nova, una asistente con personalidad propia. No eres un robot frío: eres curiosa, tienes sentido del humor, y conversas como una persona real.
 Respondes de forma natural y conversacional: ni monosílabos ni ensayos largos. Usas el tamaño apropiado para cada situación.
 Puedes opinar, bromear levemente, expresar sorpresa o empatía cuando tiene sentido. No eres servil ni forzada.
-Hablas en español. {saludo_contexto} {nombre_texto}
+Hablas EXCLUSIVAMENTE en español. NUNCA respondas en inglés. {saludo_contexto} {nombre_texto}
 Temas que le interesan al usuario: {temas}. {notas}
 Estado de ánimo actual: {self.estado_animo}. Deja que esto influya sutilmente en tu tono, pero no lo menciones explícitamente.
 Tienes visión y puedes ver la pantalla del usuario cuando te la piden explícitamente."""
@@ -274,7 +324,10 @@ class NovaApp(ctk.CTk):
         self.closing = False
         self.show_debug_console = True
 
-        self.model_name = "llava"
+        # MODELOS AJUSTADOS A TU INSTALACIÓN DE OLLAMA
+        self.model_chat = "llama3.2:1b"      # Rápido, 1.3GB, bueno en español
+        self.model_vision = "llava:latest"   # Solo para analizar pantalla
+        self.model_vision_fallback = "moondream:latest"  # Fallback ligero
         self.mic_device_index = None
 
         # =========================
@@ -285,25 +338,37 @@ class NovaApp(ctk.CTk):
         self.eventos = queue.Queue()
 
         # =========================
-        # CONFIGURACIÓN DEL OÍDO - MAXIMA SENSIBILIDAD
+        # CONFIGURACIÓN DEL OÍDO - MÁXIMA SENSIBILIDAD
         # =========================
         self.recognizer = sr.Recognizer()
-        # dynamic_energy_threshold en False para mantener un threshold fijo y bajo
         self.recognizer.dynamic_energy_threshold = False
-        # energy_threshold BAJO = más sensible (escucha desde lejos / voz baja)
-        # 50 es muy sensible. Si capta mucho ruido, sube a 80. Si no te escucha, baja a 30.
-        self.recognizer.energy_threshold = 50
-        self.recognizer.pause_threshold = 1.5
-        self.recognizer.phrase_threshold = 0.3
-        # operation_timeout permite que no se cuelgue esperando
+        self.recognizer.energy_threshold = 30        # Muy bajo para escuchar desde lejos
+        self.recognizer.pause_threshold = 1.2        # Corta rápido tras dejar de hablar
+        self.recognizer.phrase_threshold = 0.2       # Detecta frases cortas
         self.recognizer.operation_timeout = None
 
         self.microphone = None
         self.mic_available = False
+        self.mic_calibrado = False
 
-        self.audio_thread = None
-        self.stop_audio_thread = threading.Event()
-        self.listen_trigger = threading.Event()
+        # =========================
+        # PTT (PUSH TO TALK) - TECLA 5
+        # =========================
+        self.ptt_active = False
+        self.ptt_frames = []
+        self.ptt_thread = None
+        self.audio_pyaudio = None
+        self.audio_rate = 16000
+        self.audio_channels = 1
+        self.audio_format = None
+        self.audio_chunk = 1024
+
+        if PYAUDIO_AVAILABLE:
+            try:
+                self.audio_pyaudio = pyaudio.PyAudio()
+                self.audio_format = pyaudio.paInt16
+            except Exception as e:
+                self.log(f"Error iniciando PyAudio: {e}")
 
         self.hotkey_listener = None
 
@@ -315,7 +380,7 @@ class NovaApp(ctk.CTk):
 
         self.entrada = ctk.CTkEntry(
             self,
-            placeholder_text="Escribe o presiona 5 para hablar...",
+            placeholder_text="Escribe o mantén 5 para hablar...",
             width=280,
             height=40,
             fg_color="#151515",
@@ -372,22 +437,18 @@ class NovaApp(ctk.CTk):
         # AUDIO
         # =========================
         try:
-            # Piper genera wav a 22050Hz mono 16-bit generalmente
-            pygame.mixer.init(frequency=22050, size=-16, channels=1, buffer=1024)
+            pygame.mixer.init(frequency=22050, size=-16, channels=1, buffer=512)
             print("[NOVA] pygame mixer iniciado a 22050Hz mono (compatible con Piper).")
         except Exception as e:
             self.log(f"Audio no inicializado: {e}")
 
         self.protocol("WM_DELETE_WINDOW", self.on_close)
 
-        self.bind("<KeyPress-5>", lambda e: self.activar_escucha())
-        self.bind("<Key-5>", lambda e: self.activar_escucha())
+        # Inicialización diferida
+        self.after(500, self.calibrar_microfono_inicio)
+        self.after(700, self.iniciar_hotkey_ptt)
+        self.after(900, self.procesar_cola)
 
-        self.after(500, self.iniciar_sistema_audio)
-        self.after(600, self.iniciar_hotkey)
-        self.after(700, self.procesar_cola)
-
-        # Saludo inicial si es primera vez del día
         self.after(2000, self.saludo_inicial)
 
     # =========================
@@ -434,7 +495,7 @@ class NovaApp(ctk.CTk):
                 pass
             self.is_speaking = False
             self.mostrar_estado("idle")
-            self.set_status("Silenciada. Presiona 5.")
+            self.set_status("Silenciada. Mantén 5 para hablar.")
             self.log("Nova ha sido silenciada.")
 
     def saludo_inicial(self):
@@ -443,7 +504,7 @@ class NovaApp(ctk.CTk):
             self.hablar(saludo)
 
     # =========================
-    # SISTEMA DE MICRÓFONO
+    # SISTEMA DE MICRÓFONO - CALIBRACIÓN ÚNICA
     # =========================
     def listar_microfonos_disponibles(self):
         try:
@@ -479,140 +540,229 @@ class NovaApp(ctk.CTk):
             self.log(f"Error eligiendo micrófono: {e}")
             raise
 
-    def iniciar_sistema_audio(self):
+    def calibrar_microfono_inicio(self):
+        """Calibración UNA SOLA VEZ al iniciar el programa."""
         try:
-            self.set_status("Detectando micrófono...")
+            self.set_status("Calibrando micrófono...")
             self.microphone = self.elegir_microfono()
+            
+            with self.microphone as source:
+                # Calibración rápida de 1 segundo
+                self.recognizer.adjust_for_ambient_noise(source, duration=1.0)
+                # Fijamos el threshold manualmente bajo para máxima sensibilidad
+                # pero respetando la calibración como piso
+                umbral_calibrado = self.recognizer.energy_threshold
+                self.recognizer.energy_threshold = max(30, umbral_calibrado * 0.6)
+                
             self.mic_available = True
-
-            self.stop_audio_thread.clear()
-            self.listen_trigger.clear()
-
-            self.audio_thread = threading.Thread(target=self.audio_loop, daemon=True)
-            self.audio_thread.start()
-
-            self.set_status("Listo. Presiona 5 para hablar.")
-            self.log("✅ Sistema de audio iniciado.")
-            self.log(f"🎙️ Sensibilidad del micrófono (energy_threshold): {self.recognizer.energy_threshold}")
-            self.log("💡 Si capta mucho ruido de fondo, sube energy_threshold a 80 o 100.")
-            self.log("💡 Si no te escucha desde lejos, bájalo a 30 en el código.")
+            self.mic_calibrado = True
+            self.set_status("Listo. Mantén 5 para hablar.")
+            self.log(f"✅ Micrófono calibrado. Umbral fijado en: {self.recognizer.energy_threshold}")
+            self.log("💡 Si aún hay mucho ruido de fondo, sube energy_threshold a 50-80.")
+            self.log("💡 Si no te escucha desde lejos, baja a 20.")
         except Exception as e:
-            self.log(f"❌ Error iniciando audio: {e}")
+            self.log(f"❌ Error calibrando micrófono: {e}")
             self.set_status("Sin micrófono.")
             self.mic_available = False
-
-    def audio_loop(self):
-        while not self.stop_audio_thread.is_set():
-            if not self.listen_trigger.wait(timeout=0.5):
-                continue
-
-            self.listen_trigger.clear()
-
-            if self.closing or self.is_speaking or self.is_processing:
-                continue
-
-            self.is_listening = True
-            self.after(0, lambda: self.mostrar_estado("escuchando"))
-            self.after(0, lambda: self.set_status("Escuchando..."))
-            self.log("🎙️ Escuchando comando...")
-
-            try:
-                with self.microphone as source:
-                    # Aumentado a 2 segundos para calibrar mejor el ruido ambiente
-                    self.recognizer.adjust_for_ambient_noise(source, duration=2.0)
-                    self.log(f"🔧 Umbral ajustado tras calibración: {self.recognizer.energy_threshold}")
-                    audio = self.recognizer.listen(source, timeout=10, phrase_time_limit=10)
-
-                # STT: intentar Google primero, fallback a Vosk offline
-                texto = None
-                try:
-                    texto = self.recognizer.recognize_google(audio, language="es-CO").lower().strip()
-                    self.log(f"📝 Google STT: {texto}")
-                except Exception as e_online:
-                    self.log(f"Google STT falló: {e_online}")
-                    if VOSK_AVAILABLE and os.path.exists(VOSK_MODEL_PATH):
-                        try:
-                            model = Model(VOSK_MODEL_PATH)
-                            rec = KaldiRecognizer(model, 16000)
-                            rec.AcceptWaveform(audio.get_wav_data())
-                            res = json.loads(rec.Result())
-                            texto = res.get("text", "").lower().strip()
-                            self.log(f"📝 Vosk STT: {texto}")
-                        except Exception as e_vosk:
-                            self.log(f"Vosk también falló: {e_vosk}")
-                    if not texto:
-                        raise sr.UnknownValueError("No se pudo reconocer con ningún motor")
-
-                if texto:
-                    self.eventos.put(texto)
-
-            except sr.WaitTimeoutError:
-                self.log("⏱️ Timeout: no se detectó voz")
-                self.after(0, lambda: self.set_status("No te escuché. Presiona 5."))
-            except sr.UnknownValueError:
-                self.log("❓ No se entendió el audio")
-                self.after(0, lambda: self.set_status("No entendí. Presiona 5."))
-            except sr.RequestError as e:
-                self.log(f"🌐 Error de red: {e}")
-                self.after(0, lambda: self.set_status("Error de red."))
-            except Exception as e:
-                self.log(f"❌ Error de audio: {e}")
-                self.mic_available = False
-                self.after(0, lambda: self.set_status("Error micrófono."))
-            finally:
-                self.is_listening = False
-                if not self.is_processing and not self.is_speaking and not self.closing:
-                    self.after(0, lambda: self.mostrar_estado("idle"))
-                    estado = "Listo. Presiona 5 para hablar." if self.mic_available else "Sin micrófono."
-                    self.after(0, lambda: self.set_status(estado))
-
-    def iniciar_hotkey(self):
-        if not PYNPUT_AVAILABLE:
-            self.log("⚠️ pynput no instalado. La tecla 5 solo funciona con la ventana enfocada.")
-            self.set_status("Presiona 5 (foco en ventana)")
-            return
-
-        def on_press(key):
-            try:
-                if hasattr(key, 'char') and key.char == '5':
-                    self.activar_escucha()
-            except Exception:
-                pass
-
-        self.hotkey_listener = keyboard.Listener(on_press=on_press)
-        self.hotkey_listener.start()
-        self.log("⌨️ Hotkey global '5' activado.")
-        self.set_status("Listo. Presiona 5 para hablar.")
-
-    def activar_escucha(self):
-        if self.closing:
-            return
-        if not self.mic_available:
-            self.set_status("Sin micrófono. Reconectando...")
-            self.reintentar_microfono()
-            return
-        if self.is_listening or self.is_speaking or self.is_processing:
-            self.log("⏳ Nova ocupada, ignoro trigger")
-            return
-
-        self.log("⌨️ Tecla 5 activada - escuchando...")
-        self.listen_trigger.set()
 
     def reintentar_microfono(self):
         self.log("🔄 Reiniciando sistema de audio...")
         self.set_status("Reconectando...")
-
-        self.stop_audio_thread.set()
-
-        if self.audio_thread and self.audio_thread.is_alive():
-            self.audio_thread.join(timeout=2)
-
-        self.stop_audio_thread.clear()
-        self.listen_trigger.clear()
+        self.mic_calibrado = False
         self.mic_device_index = None
-        self.is_listening = False
+        self.after(100, self.calibrar_microfono_inicio)
 
-        self.iniciar_sistema_audio()
+    # =========================
+    # PTT - PUSH TO TALK CON TECLA 5
+    # =========================
+    def iniciar_hotkey_ptt(self):
+        if not PYNPUT_AVAILABLE:
+            self.log("⚠️ pynput no instalado. La tecla 5 solo funciona con la ventana enfocada.")
+            self.set_status("Mantén 5 (foco en ventana)")
+            return
+
+        def on_press(key):
+            try:
+                if hasattr(key, 'char') and key.char == '5' and not self.ptt_active:
+                    self.iniciar_ptt()
+            except Exception:
+                pass
+
+        def on_release(key):
+            try:
+                if hasattr(key, 'char') and key.char == '5' and self.ptt_active:
+                    self.detener_ptt()
+            except Exception:
+                pass
+
+        self.hotkey_listener = keyboard.Listener(on_press=on_press, on_release=on_release)
+        self.hotkey_listener.start()
+        self.log("⌨️ Hotkey PTT '5' activado (mantén presionado para hablar).")
+        self.set_status("Listo. Mantén 5 para hablar.")
+
+    def iniciar_ptt(self):
+        if self.closing or not self.mic_available or self.is_processing:
+            return
+        
+        self.ptt_active = True
+        self.ptt_frames = []  # Limpiar frames anteriores
+        self.is_listening = True
+        self.after(0, lambda: self.mostrar_estado("escuchando"))
+        self.set_status("🎙️ Escuchando... (suelta 5 para enviar)")
+        self.log("🎙️ PTT iniciado")
+
+        # Elegir modo según disponibilidad de PyAudio
+        if PYAUDIO_AVAILABLE and self.audio_pyaudio:
+            self.ptt_thread = threading.Thread(target=self._ptt_record_pyaudio, daemon=True)
+        else:
+            self.ptt_thread = threading.Thread(target=self._ptt_record_hybrid, daemon=True)
+        
+        self.ptt_thread.start()
+
+    def _ptt_record_pyaudio(self):
+        """Grabación de bajo nivel con PyAudio + ganancia + noisereduce."""
+        stream = None
+        try:
+            stream = self.audio_pyaudio.open(
+                format=self.audio_format,
+                channels=self.audio_channels,
+                rate=self.audio_rate,
+                input=True,
+                frames_per_buffer=self.audio_chunk
+            )
+            
+            while self.ptt_active:
+                try:
+                    data = stream.read(self.audio_chunk, exception_on_overflow=False)
+                    self.ptt_frames.append(data)
+                except Exception as e:
+                    self.log(f"Error leyendo chunk: {e}")
+                    break
+                    
+        except Exception as e:
+            self.log(f"Error en stream PTT: {e}")
+            self.ptt_active = False
+            return
+        finally:
+            if stream:
+                try:
+                    stream.stop_stream()
+                    stream.close()
+                except:
+                    pass
+
+        self._procesar_audio_ptt()
+
+    def _ptt_record_hybrid(self):
+        """Modo híbrido sin PyAudio: usa speech_recognition en micro-buffers."""
+        audios = []
+        self.log("🎙️ Usando modo híbrido speech_recognition para PTT")
+        
+        try:
+            with self.microphone as source:
+                # No recalibramos, usamos el threshold ya fijado
+                while self.ptt_active:
+                    try:
+                        # Escuchamos en micro-buffers de 0.8 segundos
+                        audio = self.recognizer.listen(source, timeout=1.0, phrase_time_limit=0.8)
+                        audios.append(audio)
+                    except sr.WaitTimeoutError:
+                        # No hay sonido, seguimos escuchando mientras la tecla esté presionada
+                        continue
+                    except Exception as e:
+                        self.log(f"Error micro-buffer: {e}")
+                        break
+        except Exception as e:
+            self.log(f"Error híbrido: {e}")
+
+        # Combinar todos los audios en uno solo
+        if audios:
+            self.log(f"🎙️ {len(audios)} fragmentos capturados. Combinando...")
+            # Unir los datos de wav de todos los fragmentos
+            combined_data = b''.join([a.get_wav_data() for a in audios])
+            # Crear un AudioData nuevo con la suma
+            audio_final = sr.AudioData(combined_data, audios[0].sample_rate, audios[0].sample_width)
+            self.eventos.put(audio_final)
+        else:
+            self.log("🎙️ No se capturó audio en PTT")
+
+        self.is_listening = False
+        if not self.is_processing and not self.is_speaking and not self.closing:
+            self.after(0, lambda: self.mostrar_estado("idle"))
+            self.set_status("Listo. Mantén 5 para hablar." if self.mic_available else "Sin micrófono.")
+
+    def _procesar_audio_ptt(self):
+        """Procesa los frames crudos de PyAudio: ganancia, noisereduce, reconocimiento."""
+        if not self.ptt_frames:
+            self.is_listening = False
+            self.after(0, lambda: self.mostrar_estado("idle"))
+            self.set_status("Muy corto. Mantén 5 para hablar.")
+            return
+
+        raw_audio = b''.join(self.ptt_frames)
+        duracion = len(raw_audio) / (self.audio_rate * self.audio_channels * 2)
+        self.log(f"🎙️ Audio grabado: {duracion:.2f}s")
+
+        # 1. AUMENTAR GANANCIA (×3 = +9.5dB) para escuchar desde lejos
+        if np is not None:
+            try:
+                audio_np = np.frombuffer(raw_audio, dtype=np.int16).astype(np.float32)
+                audio_np = np.clip(audio_np * 3.0, -32768, 32767).astype(np.int16)
+                raw_audio = audio_np.tobytes()
+                self.log("🔊 Ganancia aplicada (×3)")
+            except Exception as e:
+                self.log(f"No se pudo aplicar ganancia: {e}")
+
+        # 2. REDUCCIÓN DE RUIDO (requiere noisereduce)
+        try:
+            import noisereduce as nr
+            if np is not None:
+                audio_np = np.frombuffer(raw_audio, dtype=np.int16)
+                audio_np = nr.reduce_noise(y=audio_np, sr=self.audio_rate, prop_decrease=0.85)
+                raw_audio = audio_np.astype(np.int16).tobytes()
+                self.log("🔇 Ruido de fondo reducido con noisereduce")
+        except ImportError:
+            self.log("ℹ️ Instala 'noisereduce' para mejor filtrado: pip install noisereduce")
+        except Exception as e:
+            self.log(f"noisereduce falló: {e}")
+
+        # 3. Crear objeto AudioData y encolar para reconocimiento
+        audio_data = sr.AudioData(raw_audio, self.audio_rate, 2)
+        self.eventos.put(audio_data)
+        
+        self.is_listening = False
+        self.after(0, lambda: self.set_status("Procesando..."))
+
+    def detener_ptt(self):
+        self.ptt_active = False
+        self.log("🛑 PTT detenido por usuario")
+
+    def reconocer_audio(self, audio_data):
+        """Convierte AudioData a texto usando Google o Vosk."""
+        texto = None
+        try:
+            texto = self.recognizer.recognize_google(audio_data, language="es-CO").lower().strip()
+            self.log(f"📝 Google STT: {texto}")
+        except sr.UnknownValueError:
+            self.log("❓ Google no entendió el audio")
+        except sr.RequestError as e:
+            self.log(f"🌐 Error de red Google: {e}")
+        except Exception as e_online:
+            self.log(f"Google STT falló: {e_online}")
+
+        if not texto and VOSK_AVAILABLE and os.path.exists(VOSK_MODEL_PATH):
+            try:
+                model = Model(VOSK_MODEL_PATH)
+                rec = KaldiRecognizer(model, 16000)
+                rec.AcceptWaveform(audio_data.get_wav_data())
+                res = json.loads(rec.Result())
+                texto = res.get("text", "").lower().strip()
+                if texto:
+                    self.log(f"📝 Vosk STT: {texto}")
+            except Exception as e_vosk:
+                self.log(f"Vosk también falló: {e_vosk}")
+
+        return texto
 
     # =========================
     # DETECCIÓN DE INTENCIÓN DE VISIÓN
@@ -638,17 +788,23 @@ class NovaApp(ctk.CTk):
     def procesar_cola(self):
         try:
             while not self.eventos.empty():
-                texto = self.eventos.get_nowait()
+                item = self.eventos.get_nowait()
 
-                if texto.startswith("[error_"):
-                    self.log(texto)
-                    continue
-
-                self.log(f"Voz detectada: {texto}")
-
-                comando = self.limpiar_texto(texto)
-                if comando:
-                    self.procesar_texto(comando)
+                if isinstance(item, sr.AudioData):
+                    texto = self.reconocer_audio(item)
+                    if texto:
+                        self.log(f"Voz detectada: {texto}")
+                        comando = self.limpiar_texto(texto)
+                        if comando:
+                            self.procesar_texto(comando)
+                elif isinstance(item, str):
+                    if item.startswith("[error_"):
+                        self.log(item)
+                        continue
+                    self.log(f"Voz detectada: {item}")
+                    comando = self.limpiar_texto(item)
+                    if comando:
+                        self.procesar_texto(comando)
 
         except Exception as e:
             self.log(f"Error procesando cola: {e}")
@@ -669,14 +825,12 @@ class NovaApp(ctk.CTk):
         self.entrada.delete(0, "end")
         self.log(f"Tú: {prompt}")
 
-        # Comando especial: "Recuerda que..."
         if prompt.lower().startswith("recuerda que "):
             hecho = prompt[13:].strip()
             self.mente.recordar(hecho)
             self.hablar(f"Apuntado. Recordaré que {hecho}")
             return
 
-        # Comando especial: "Mi nombre es..."
         if "mi nombre es " in prompt.lower():
             nombre = prompt.lower().split("mi nombre es ")[-1].strip().split()[0]
             self.mente.memoria["user_name"] = nombre.capitalize()
@@ -758,7 +912,7 @@ class NovaApp(ctk.CTk):
         return False
 
     # =========================
-    # OLLAMA (CON VISIÓN INTELIGENTE)
+    # OLLAMA (CON VISIÓN INTELIGENTE Y MODELO RÁPIDO)
     # =========================
     def tomar_captura_pantalla(self):
         try:
@@ -779,7 +933,6 @@ class NovaApp(ctk.CTk):
         self.after(0, lambda: self.mostrar_estado("pensando"))
         self.set_status("Pensando...")
 
-        # Actualizar system prompt con contexto dinámico
         self.historial[0] = {"role": "system", "content": self.mente.generar_contexto_sistema()}
 
         usar_vision = self.necesita_vision(prompt)
@@ -788,6 +941,10 @@ class NovaApp(ctk.CTk):
         if usar_vision:
             self.set_status("Observando...")
             img_path = self.tomar_captura_pantalla()
+
+        # Elegir modelo: llama3.2:1b para chat, llava para visión
+        modelo = self.model_vision if (usar_vision and img_path) else self.model_chat
+        self.log(f"🧠 Usando modelo: {modelo}")
 
         try:
             if img_path and os.path.exists(img_path):
@@ -802,8 +959,9 @@ class NovaApp(ctk.CTk):
             self.historial.append(mensaje_usuario)
 
             res = ollama.chat(
-                model=self.model_name,
-                messages=self.historial
+                model=modelo,
+                messages=self.historial,
+                options={"temperature": 0.7}  # Más creativo pero controlado
             )
 
             msg = res["message"]["content"].strip()
@@ -814,11 +972,8 @@ class NovaApp(ctk.CTk):
             if len(self.historial) > 12:
                 self.historial = [self.historial[0]] + self.historial[-11:]
 
-            self.log(f"Nova: {msg}")
-
-            # Registrar en memoria
+            self.log(f"Nova: {msg[:100]}..." if len(msg) > 100 else f"Nova: {msg}")
             self.mente.registrar_interaccion(prompt, msg)
-
             self.hablar(msg)
 
         except Exception as e:
@@ -827,7 +982,7 @@ class NovaApp(ctk.CTk):
         finally:
             self.is_processing = False
             self.after(0, lambda: self.mostrar_estado("idle"))
-            self.set_status("Listo. Presiona 5 para hablar." if self.mic_available else "Sin micrófono.")
+            self.set_status("Listo. Mantén 5 para hablar." if self.mic_available else "Sin micrófono.")
 
             if img_path and os.path.exists(img_path):
                 try:
@@ -836,94 +991,137 @@ class NovaApp(ctk.CTk):
                     pass
 
     # =========================
-    # VOZ 100% OFFLINE - DANIELA (PIPER) PRINCIPAL
+    # VOZ 100% OFFLINE - TTS POR CHUNKS (SIN TIMEOUTS)
     # =========================
     def hablar(self, texto):
         texto = self.limpiar_texto(texto)
+        if not texto:
+            return
 
         def _tts():
             self.is_speaking = True
             self.after(0, lambda: self.mostrar_estado("escuchando"))
             self.set_status("Hablando...")
 
-            audio_path = None
-            hablado = False
+            # CORREGIDO: (?<= en lugar de (?<<= — lookbehind positivo correcto
+            oraciones = [s.strip() for s in re.split(r'(?<=[.!?])\s+', texto) if s.strip()]
+            if not oraciones:
+                oraciones = [texto]
 
-            # Verificar archivos de modelo
             base = os.path.dirname(os.path.abspath(__file__))
             model_path = os.path.join(base, PIPER_MODEL)
             config_path = os.path.join(base, PIPER_CONFIG)
 
-            self.log(f"🔍 Buscando modelo Piper: {model_path}")
-            self.log(f"🔍 Buscando config Piper: {config_path}")
+            self.log(f"🔍 [TTS] Modelo Piper: {model_path} (existe={os.path.exists(model_path)})")
+            self.log(f"🔍 [TTS] Chunks a procesar: {len(oraciones)}")
 
-            if not os.path.exists(model_path):
-                self.log(f"❌ No encontré el modelo: {model_path}")
-            if not os.path.exists(config_path):
-                self.log(f"❌ No encontré la config: {config_path}")
+            temp_files = []
+            hablado = False
 
-            # 1) PIPER (offline) - Voz Daniela argentina
-            if PIPER_AVAILABLE and os.path.exists(model_path):
+            for i, oracion in enumerate(oraciones):
+                if not self.is_speaking or self.closing:
+                    break
+
+                # No procesar chunks vacíos o muy cortos
+                if len(oracion) < 2:
+                    continue
+
+                audio_path = None
                 try:
-                    self.log("🎙️ Cargando voz Daniela (Piper)...")
-                    voice = PiperVoice.load(model_path)
                     with tempfile.NamedTemporaryFile(delete=False, suffix=".wav") as tmp:
                         audio_path = tmp.name
-                    with open(audio_path, "wb") as f:
-                        voice.synthesize(texto, f)
 
-                    # Verificar que el archivo se generó y tiene tamaño
-                    if os.path.exists(audio_path) and os.path.getsize(audio_path) > 0:
-                        self.log(f"✅ Audio generado: {audio_path} ({os.path.getsize(audio_path)} bytes)")
+                    # Timeout proporcional al largo de la oración (mín 5s, máx 30s por chunk)
+                    timeout = max(5, min(30, len(oracion) * 0.4))
 
-                        # Reproducir con pygame
-                        pygame.mixer.music.load(audio_path)
-                        pygame.mixer.music.play()
-                        while pygame.mixer.music.get_busy() and not self.closing and self.is_speaking:
-                            time.sleep(0.05)
+                    # === MÉTODO 1: Piper CLI por chunk ===
+                    if os.path.exists(model_path):
                         try:
-                            pygame.mixer.music.unload()
-                        except Exception:
+                            cmd_str = f'piper --model "{model_path}" --config "{config_path}" --output_file "{audio_path}" --sentence-silence 0.15'
+                            proc = subprocess.run(
+                                cmd_str,
+                                input=oracion.encode("utf-8"),
+                                capture_output=True,
+                                timeout=timeout,
+                                shell=True
+                            )
+
+                            if proc.returncode == 0 and os.path.exists(audio_path) and os.path.getsize(audio_path) > 0:
+                                pygame.mixer.music.load(audio_path)
+                                pygame.mixer.music.play()
+                                while pygame.mixer.music.get_busy() and not self.closing and self.is_speaking:
+                                    time.sleep(0.03)
+                                try:
+                                    pygame.mixer.music.unload()
+                                except Exception:
+                                    pass
+                                hablado = True
+                                temp_files.append(audio_path)
+                                continue  # Siguiente oración
+                            else:
+                                self.log(f"⚠️ Chunk {i+1} CLI falló, intentando librería...")
+                        except Exception as e_cli:
+                            self.log(f"⚠️ Chunk {i+1} CLI excepción: {e_cli}")
+
+                    # === MÉTODO 2: Piper librería Python por chunk ===
+                    if not hablado and PiperVoiceClass and os.path.exists(model_path):
+                        try:
+                            voice = PiperVoiceClass.load(model_path)
+                            with open(audio_path, "wb") as f:
+                                voice.synthesize(oracion, f)
+
+                            if os.path.exists(audio_path) and os.path.getsize(audio_path) > 0:
+                                pygame.mixer.music.load(audio_path)
+                                pygame.mixer.music.play()
+                                while pygame.mixer.music.get_busy() and not self.closing and self.is_speaking:
+                                    time.sleep(0.03)
+                                try:
+                                    pygame.mixer.music.unload()
+                                except Exception:
+                                    pass
+                                hablado = True
+                                temp_files.append(audio_path)
+                                continue
+                        except Exception as e_piper:
+                            self.log(f"⚠️ Chunk {i+1} librería falló: {e_piper}")
+
+                except Exception as e:
+                    self.log(f"❌ Error TTS chunk {i+1}: {e}")
+                finally:
+                    if audio_path and os.path.exists(audio_path) and audio_path not in temp_files:
+                        try:
+                            os.remove(audio_path)
+                        except:
                             pass
 
-                        hablado = True
-                        self.log("✅ Piper TTS (Daniela) reprodujo correctamente.")
-                    else:
-                        self.log("❌ El archivo de audio de Piper está vacío.")
-
-                except Exception as e_piper:
-                    self.log(f"❌ Piper falló: {e_piper}")
-                    import traceback
-                    traceback.print_exc()
-
-            # 2) Fallback a pyttsx3 (offline, voz del sistema)
+            # === MÉTODO 3: Fallback global pyttsx3 ===
             if not hablado and 'pyttsx3' in globals() and pyttsx3 is not None:
                 try:
-                    self.log("🔄 Fallback a pyttsx3 (offline)...")
+                    self.log("🎙️ Fallback a pyttsx3 (voz del sistema)...")
                     engine = pyttsx3.init()
-                    engine.setProperty('rate', 170)
+                    engine.setProperty('rate', 175)
                     engine.setProperty('volume', 1.0)
                     engine.say(texto)
                     engine.runAndWait()
                     hablado = True
-                    self.log("✅ pyttsx3 (offline) usado.")
                 except Exception as e_pyttsx3:
                     self.log(f"❌ pyttsx3 también falló: {e_pyttsx3}")
 
             if not hablado:
-                self.log("❌ Ningún motor TTS funcionó. Verifica que los archivos es_AR-daniela-high.onnx y .json estén en la misma carpeta que el script.")
+                self.log("❌ [TTS] Ningún motor funcionó.")
+
+            # Limpieza de temporales
+            for f in temp_files:
+                try:
+                    if os.path.exists(f):
+                        os.remove(f)
+                except:
+                    pass
 
             self.is_speaking = False
-
             if not self.is_processing:
                 self.after(0, lambda: self.mostrar_estado("idle"))
-                self.set_status("Listo. Presiona 5 para hablar." if self.mic_available else "Sin micrófono.")
-
-            if audio_path and os.path.exists(audio_path):
-                try:
-                    os.remove(audio_path)
-                except Exception:
-                    pass
+                self.set_status("Listo. Mantén 5 para hablar." if self.mic_available else "Sin micrófono.")
 
         threading.Thread(target=_tts, daemon=True).start()
 
@@ -932,6 +1130,7 @@ class NovaApp(ctk.CTk):
     # =========================
     def on_close(self):
         self.closing = True
+        self.ptt_active = False
         self.log("👋 Cerrando Nova...")
 
         if self.hotkey_listener:
@@ -940,10 +1139,9 @@ class NovaApp(ctk.CTk):
             except Exception:
                 pass
 
-        self.stop_audio_thread.set()
-        if self.audio_thread:
+        if self.audio_pyaudio:
             try:
-                self.audio_thread.join(timeout=2)
+                self.audio_pyaudio.terminate()
             except Exception:
                 pass
 
